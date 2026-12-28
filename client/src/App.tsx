@@ -442,12 +442,12 @@ function CreateEvent({onBack, onSubmit, busy, groups}: {onBack: () => void; onSu
      onSubmit({name: name.trim(), groupId, startsAt: dateValue.toISOString(), imageUrl});
    }}>
      <div className="event-import">
-       <label htmlFor="event-source-url">{t("TicketDive or LivePocket event URL")}</label>
+       <label htmlFor="event-source-url">{t("TicketDive, LivePocket, or TIGET event URL")}</label>
        <div className="event-import-row">
          <input id="event-source-url" type="text" inputMode="url" autoComplete="off" value={eventUrl} disabled={busy} placeholder="https://ticketdive.com/event/…" aria-describedby="event-import-help" onChange={e => changeEventUrl(e.target.value)} onBlur={() => {
            if (eventUrl.trim() && !sourceUrl) {
              setImportStatus('error');
-             setImportMessage('Use an HTTPS TicketDive /event/ link or LivePocket /e/ link. You can also enter the details manually.');
+             setImportMessage('Use an HTTPS TicketDive /event/, LivePocket /e/, or TIGET /events/ URL.');
            }
          }} onKeyDown={e => {
            if (e.key === 'Enter') {
@@ -458,7 +458,7 @@ function CreateEvent({onBack, onSubmit, busy, groups}: {onBack: () => void; onSu
          <button type="button" className="button secondary" disabled={busy || importing || !sourceUrl} onClick={() => void fetchEvent(sourceUrl, true)}>{importing ? <><span className="spinner" aria-hidden="true"/> {t("Fetching…")}</> : importStatus === 'error' ? t('Retry fetch') : t('Fetch details')}</button>
        </div>
        <p id="event-import-help" className="field-help">{t("Imports the event title, original main image and performance start time when available.")}</p>
-       {importMessage && <div className={`import-status ${importStatus}`} role={importStatus === 'error' ? 'alert' : 'status'}>{importStatus === 'success' && <Check size={15} aria-hidden="true"/>}<span>{t(importMessage, {defaultValue: importMessage})}{importStatus === 'error' && importMessage !== 'Use an HTTPS TicketDive /event/ link or LivePocket /e/ link. You can also enter the details manually.' ? ` ${t('You can retry or enter the details manually.')}` : ''}</span></div>}
+       {importMessage && <div className={`import-status ${importStatus}`} role={importStatus === 'error' ? 'alert' : 'status'}>{importStatus === 'success' && <Check size={15} aria-hidden="true"/>}<span>{t(importMessage, {defaultValue: importMessage})}{importStatus === 'error' && <> {sourceUrl ? t('You can retry or enter the details manually.') : t('You can also enter the details manually.')}</>}</span></div>}
      </div>
      <div className="panel-title"><h2>{t("Event details")}</h2></div>
      <label>{t("Event name")} <span className="required">*</span><input required maxLength={200} value={name} onChange={e => {nameEdited.current = true; nameRevision.current += 1; setName(e.target.value);}} placeholder={t("e.g. Spring Live 2026")}/></label>
@@ -480,7 +480,8 @@ function eventImportUrl(value: string): string {
    if (url.protocol !== 'https:' || url.username || url.password || url.port) return '';
    const ticketDive = ['ticketdive.com', 'www.ticketdive.com'].includes(url.hostname) && /^\/event\/[a-z\d_-]+\/?$/i.test(url.pathname);
    const livePocket = ['livepocket.jp', 't.livepocket.jp'].includes(url.hostname) && /^\/e\/[a-z\d_-]+\/?$/i.test(url.pathname);
-   return ticketDive || livePocket ? `${url.origin}${url.pathname.replace(/\/$/, '')}` : '';
+   const tiget = url.hostname === 'tiget.net' && /^\/events\/\d+\/?$/.test(url.pathname);
+   return ticketDive || livePocket || tiget ? `${url.origin}${url.pathname.replace(/\/$/, '')}` : '';
  } catch { return ''; }
 }
 type RequestCardProps = {

@@ -5,13 +5,20 @@ import { EventImportError, fetchEventImport } from '../dist/event-import.js';
 
 const TICKET_URL = 'https://ticketdive.com/event/kuruidaore15';
 const LIVE_URL = 'https://livepocket.jp/e/avsvo';
+const TIGET_URL = 'https://tiget.net/events/547588';
 const TICKET_IMAGE = 'https://storage.googleapis.com/playyte-ticket-prod_event/original.webp';
 const LIVE_IMAGE = 'https://livepocket.jp/public/event_image/filename/710713/original.webp';
+const TIGET_IMAGE = 'https://d13rtcers002cb.cloudfront.net/images/2706b8cc-4efd-42ea-8cc2-4d71d0f13a86';
 const WEBP = Buffer.from('UklGRiIAAABXRUJQVlA4IBYAAAAwAQCdASoBAAEADsD+JaQAA3AAAAAA', 'base64');
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aAFcAAAAASUVORK5CYII=', 'base64');
 const page = html => new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8' } });
 const picture = (body = WEBP, contentType = 'image/webp', headers = {}) => new Response(body, { headers: { 'content-type': contentType, ...headers } });
 const liveHtml = (image = LIVE_IMAGE, title = '11/04 DaTuRa-ダチュラ-presents. 「ダチュラ学園」') => `<h1 class="heading01">${title}</h1><img alt="イベントイメージ画像" src="${image}">`;
+const tigetHtml = (image = TIGET_IMAGE) => `<h1 class="header-title">TIGET</h1>
+  <h1 class="pg-event__header__title">Alice in,Wonderland 2026 LAST FES - NAGOYA -</h1>
+  <img class="lazyload pg-event__event_image" data-src="${image}" src="data:image/gif;base64,R0lGODlh">
+  <dl><dt class="pg-event__detail__title">開催日</dt><dd class="pg-event__detail__contents">2026年12月29日(火)</dd></dl>`;
+const tigetTicket = time => `<dl><dt class="pg-event__detail__title">開場 15:00 / 開演 ${time}</dt><dd class="pg-event__detail__ticket">一般</dd></dl>`;
 const liveSchedule = `<dl class="event-detail-info__list">
   <div class="event-detail-info__block">
     <dt class="event-detail-info__title"><span class="event-detail-info__date">開催日</span></dt>
@@ -82,6 +89,49 @@ test('LivePocket uses the complete h1 title and main image, preserving original 
   assert.deepEqual(result.image, WEBP);
 });
 
+test('TIGET imports the lazy-loaded original and the performance time shared by ticket tiers', async () => {
+  const jpeg = Buffer.from('ffd8ffe000104a4649460001', 'hex');
+  const { fetch, calls } = mockFetch({
+    [TIGET_URL]: page(`<script type="application/ld+json">{"startDate":"2026-12-29T15:00:00+09:00"}</script>
+      <meta property="og:title" content="Short title..."><meta property="og:image" content="${TIGET_IMAGE}_thumbnail_l">
+      ${tigetHtml()}${tigetTicket('15:30')}${tigetTicket('15:30')}`),
+    [TIGET_IMAGE]: picture(jpeg, 'application/octet-stream'),
+  });
+  assert.deepEqual(await fetchEventImport(`${TIGET_URL}#tickets`, { fetch }), {
+    name: 'Alice in,Wonderland 2026 LAST FES - NAGOYA -', startsAt: '2026-12-29T15:30',
+    image: jpeg, contentType: 'image/jpeg', extension: '.jpg',
+  });
+  assert.deepEqual(calls.map(call => call.url), [TIGET_URL, TIGET_IMAGE]);
+});
+
+test('TIGET leaves ambiguous or missing showtimes for manual entry', async () => {
+  for (const html of [
+    tigetHtml() + '<dl><dt class="pg-event__detail__title">開場 15:00</dt></dl>',
+    tigetHtml() + tigetTicket('15:30') + tigetTicket('19:30'),
+    tigetHtml() + tigetTicket('25:00'),
+  ]) {
+    const { fetch } = mockFetch({ [TIGET_URL]: page(html), [TIGET_IMAGE]: picture() });
+    const result = await fetchEventImport(TIGET_URL, { fetch });
+    assert.equal(result.startsAt, undefined);
+  }
+});
+
+test('TIGET only accepts original images from its own distribution and checks their bytes', async () => {
+  for (const image of [
+    TIGET_IMAGE.replace('d13rtcers002cb', 'another'),
+    TIGET_IMAGE.replace('/images/', '/other/'),
+    TIGET_IMAGE + '_thumbnail_l', TIGET_IMAGE.replace('https:', 'http:'), LIVE_IMAGE,
+  ]) {
+    const { fetch, calls } = mockFetch({ [TIGET_URL]: page(tigetHtml(image)) });
+    await assert.rejects(fetchEventImport(TIGET_URL, { fetch }), errorStatus(422, /image/i));
+    assert.equal(calls.length, 1);
+  }
+  for (const response of [picture('<html>error</html>', 'application/octet-stream'), picture(png, 'image/jpeg')]) {
+    const { fetch } = mockFetch({ [TIGET_URL]: page(tigetHtml()), [TIGET_IMAGE]: response });
+    await assert.rejects(fetchEventImport(TIGET_URL, { fetch }), errorStatus(422, /image/i));
+  }
+});
+
 test('leaves the date and time unset for non-calendar dates, invalid times or doors-only listings', async () => {
   for (const [url, image, html] of [
     [LIVE_URL, LIVE_IMAGE, liveHtml() + liveSchedule.replace('11月24日', '2月29日')],
@@ -110,8 +160,11 @@ test('falls back to event-specific Open Graph metadata and strips the provider s
   const { fetch } = mockFetch({
     [TICKET_URL]: page(`<meta property="og:title" content="A &amp; B | TicketDive"><meta property="og:image" content="${TICKET_IMAGE}">`),
     [TICKET_IMAGE]: picture(),
+    [TIGET_URL]: page(`<meta property="og:title" content="A &amp; B のチケット購入・予約は TIGET から"><meta property="og:image" content="${TIGET_IMAGE}">`),
+    [TIGET_IMAGE]: picture(),
   });
   assert.equal((await fetchEventImport(TICKET_URL, { fetch })).name, 'A & B');
+  assert.equal((await fetchEventImport(TIGET_URL, { fetch })).name, 'A & B');
 });
 
 test('rejects arbitrary URLs, alternate ports, credentials and non-event provider paths before fetching', async () => {
@@ -120,6 +173,8 @@ test('rejects arbitrary URLs, alternate ports, credentials and non-event provide
     'https://ticketdive.com.evil.example/event/abc', 'https://ticketdive.com:8443/event/abc',
     'https://user:password@ticketdive.com/event/abc', 'https://ticketdive.com/',
     'https://livepocket.jp/news/110', 'file:///etc/passwd', 'not a URL',
+    'http://tiget.net/events/547588', 'https://tiget.net.evil.example/events/547588',
+    'https://tiget.net/events/abc', 'https://tiget.net/event/547588', 'https://tiget.net/events/547588/widgets',
   ]) {
     await assert.rejects(fetchEventImport(url, { fetch: async () => assert.fail('Must not fetch invalid URL') }), errorStatus(400));
   }
@@ -147,7 +202,7 @@ test('supports www TicketDive and safe redirects within each provider', async ()
 test('revalidates every redirect and never contacts private, unrelated, cross-provider or non-event destinations', async () => {
   for (const destination of [
     'http://127.0.0.1/admin', 'https://evil.example/event/abc',
-    LIVE_URL, 'https://ticketdive.com/api/proxy?url=http://localhost',
+    LIVE_URL, TIGET_URL, 'https://ticketdive.com/api/proxy?url=http://localhost',
   ]) {
     const { fetch, calls } = mockFetch({
       [TICKET_URL]: new Response(null, { status: 302, headers: { location: destination } }),

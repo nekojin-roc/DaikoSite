@@ -1,7 +1,24 @@
 import { load } from "cheerio";
 import { z } from "zod";
 
-type Provider = "ticketdive" | "livepocket";
+const eventSelectors = {
+  ticketdive: {
+    title: '[class*="EventInfoUnit_name__"]',
+    images: ['img[class*="EventImage_image__"]', 'img[alt="fv画像"]'],
+    titleSuffix: /\s*[|｜]\s*TicketDive\s*$/i,
+  },
+  livepocket: {
+    title: "h1.heading01",
+    images: ['img[alt="イベントイメージ画像"]'],
+    titleSuffix: /のチケット情報\s*[|｜]\s*LivePocket.*$/iu,
+  },
+  tiget: {
+    title: "h1.pg-event__header__title",
+    images: ["img.pg-event__event_image"],
+    titleSuffix: /\s*(?:のチケット購入・予約は\s*TIGET\s*から|[|｜]\s*TIGET)$/iu,
+  },
+};
+type Provider = keyof typeof eventSelectors;
 type Fetch = typeof globalThis.fetch;
 type ImportedEvent = { name: string; image: Buffer; contentType: string; extension: string; startsAt?: string };
 
@@ -11,6 +28,7 @@ const TIMEOUT_MS = 60_000;
 const MAX_REDIRECTS = 5;
 const redirectStatuses = new Set([301, 302, 303, 307, 308]);
 const localDateTime = z.iso.datetime({ local: true, precision: -1 });
+const performanceTime = /開演(?:時(?:間|刻))?\s*:?\s*(\d{1,2}\s*:\s*\d{2})(?![\d:])/u;
 
 export class EventImportError extends Error {
   constructor(message: string, public readonly statusCode: number) {
@@ -31,6 +49,7 @@ function eventProvider(url: URL): Provider | undefined {
   if (!secureUrl(url)) return undefined;
   if (["ticketdive.com", "www.ticketdive.com"].includes(url.hostname) && /^\/event\/[a-z\d_-]+\/?$/i.test(url.pathname)) return "ticketdive";
   if (["livepocket.jp", "t.livepocket.jp"].includes(url.hostname) && /^\/e\/[a-z\d_-]+\/?$/i.test(url.pathname)) return "livepocket";
+  if (url.hostname === "tiget.net" && /^\/events\/\d+\/?$/.test(url.pathname)) return "tiget";
   return undefined;
 }
 
@@ -42,6 +61,10 @@ function allowedImage(url: URL, provider: Provider): boolean {
   if (/(?:no[_-]?image|noimg|placeholder)/i.test(pathname)) return false;
   if (provider === "ticketdive") {
     return url.hostname === "storage.googleapis.com" && /^\/playyte-ticket-prod_event\/[^/]+$/.test(pathname);
+  }
+  if (provider === "tiget") {
+    // Only the unsuffixed UUID is the original. Thumbnails share the same CDN.
+    return url.hostname === "d13rtcers002cb.cloudfront.net" && /^\/images\/[a-f\d]{8}-(?:[a-f\d]{4}-){3}[a-f\d]{12}$/i.test(pathname);
   }
   return ["livepocket.jp", "t.livepocket.jp"].includes(url.hostname) && /^\/public\/event_image\/filename\/\d+\/[^/]+$/.test(pathname);
 }
@@ -74,6 +97,21 @@ function normalizeSchedule(date: unknown, startTime: unknown): string | undefine
 }
 
 function eventSchedule($: ReturnType<typeof load>, provider: Provider): string | undefined {
+  if (provider === "tiget") {
+    // TIGET's structured startDate is the doors time. Ticket tiers repeat the actual show time.
+    const labels = $(".pg-event__detail__title");
+    const date = labels.filter((_, label) => $(label).text().trim() === "開催日").next("dd").text();
+    const times = new Set<string>();
+    for (const label of labels) {
+      const startTime = performanceTime.exec($(label).text().normalize("NFKC"))?.[1];
+      if (!startTime) continue;
+      const startsAt = normalizeSchedule(date, startTime);
+      if (!startsAt) return undefined;
+      times.add(startsAt);
+    }
+    return times.size === 1 ? [...times][0] : undefined;
+  }
+
   if (provider === "livepocket") {
     for (const list of $(".event-detail-info__list")) {
       const details = $(list);
@@ -92,30 +130,25 @@ function eventSchedule($: ReturnType<typeof load>, provider: Provider): string |
     .filter((_, label) => $(label).text().trim() === "公演日時")
     .first().next("span").text().normalize("NFKC");
   const date = /^\s*(\d{4}\s*\/\s*\d{1,2}\s*\/\s*\d{1,2})(?!\d)/u.exec(details)?.[1];
-  const startTime = /開演(?:時(?:間|刻))?\s*:?\s*(\d{1,2}\s*:\s*\d{2})(?![\d:])/u.exec(details)?.[1];
+  const startTime = performanceTime.exec(details)?.[1];
   return normalizeSchedule(date, startTime);
 }
 
 function metadata(html: string, pageUrl: URL, provider: Provider): { name: string; imageUrl: URL; startsAt?: string } {
   const $ = load(html);
-  const titleSelector = provider === "ticketdive" ? '[class*="EventInfoUnit_name__"]' : "h1.heading01";
-  let name = $(titleSelector).first().text().replace(/\s+/gu, " ").trim();
+  const selectors = eventSelectors[provider];
+  let name = $(selectors.title).first().text().replace(/\s+/gu, " ").trim();
   if (!name) {
     name = $('meta[property="og:title"]').attr("content")?.replace(/\s+/gu, " ").trim() ?? "";
-    name = provider === "ticketdive"
-      ? name.replace(/\s*[|｜]\s*TicketDive\s*$/i, "")
-      : name.replace(/のチケット情報\s*[|｜]\s*LivePocket.*$/iu, "");
+    name = name.replace(selectors.titleSuffix, "");
     // LivePocket can publish a shortened OG title; never silently import that.
-    if (/(?:\.{3}|…)\s*$/u.test(name) || /^(?:TicketDive|LivePocket(?:（ライブポケット）)?)$/i.test(name)) name = "";
+    if (/(?:\.{3}|…)\s*$/u.test(name) || /^(?:TicketDive|LivePocket(?:（ライブポケット）)?|TIGET)$/i.test(name)) name = "";
   }
   if (!name) throw new EventImportError("The event title could not be found. Enter it manually or check the event URL.", 422);
   if (name.length > 200) throw new EventImportError("The event title is longer than 200 characters. Enter a shorter title manually.", 422);
 
-  const imageSelectors = provider === "ticketdive"
-    ? ['img[class*="EventImage_image__"]', 'img[alt="fv画像"]']
-    : ['img[alt="イベントイメージ画像"]'];
   const candidates: string[] = [];
-  for (const selector of imageSelectors) {
+  for (const selector of selectors.images) {
     // Only the first main image belongs to this event; later images may be recommendations.
     const element = $(selector).first();
     const srcset = element.attr("srcset") ?? element.attr("data-srcset") ?? "";
@@ -275,9 +308,9 @@ export async function fetchEventImport(input: string, options: { fetch?: Fetch; 
   try {
     if (typeof input !== "string" || input.length > 2048) throw new Error("Invalid URL");
     url = new URL(input.trim());
-  } catch { throw new EventImportError("Enter a valid HTTPS TicketDive or LivePocket event URL.", 400); }
+  } catch { throw new EventImportError("Enter a valid HTTPS TicketDive, LivePocket, or TIGET event URL.", 400); }
   const provider = eventProvider(url);
-  if (!provider) throw new EventImportError("Use an HTTPS TicketDive /event/ URL or LivePocket /e/ event URL.", 400);
+  if (!provider) throw new EventImportError("Use an HTTPS TicketDive /event/, LivePocket /e/, or TIGET /events/ URL.", 400);
   url.hash = "";
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), TIMEOUT_MS);
@@ -293,13 +326,15 @@ export async function fetchEventImport(input: string, options: { fetch?: Fetch; 
     const { name, imageUrl, startsAt } = metadata((await readBody(page.response, HTML_LIMIT, "page")).toString("utf8"), page.url, provider);
     const { response } = await request(imageUrl, provider, "image", fetcher, controller.signal);
     const contentType = response.headers.get("content-type")?.split(";")[0].trim().toLowerCase();
-    if (!["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"].includes(contentType ?? "")) {
+    // TIGET serves original images as generic binary data. Identify those by their raster signature.
+    const binaryImage = provider === "tiget" && contentType === "application/octet-stream";
+    if (!binaryImage && !["image/jpeg", "image/png", "image/webp", "image/gif", "image/avif"].includes(contentType ?? "")) {
       await cancel(response);
       throw new EventImportError("The event image must be a JPEG, PNG, WebP, GIF, or AVIF image.", 422);
     }
     const image = await readBody(response, IMAGE_LIMIT, "image");
     const format = rasterFormat(image);
-    if (!format || format.contentType !== contentType) throw new EventImportError("The event image content does not match its image format.", 422);
+    if (!format || (!binaryImage && format.contentType !== contentType)) throw new EventImportError("The event image content does not match its image format.", 422);
     return { name, image, ...format, ...(startsAt ? { startsAt } : {}) };
   } catch (error) {
     if (error instanceof EventImportChallengeError && provider === "livepocket" && (options.browserImport || process.env.DAIKO_BROWSER_IMPORT_URL)) {
